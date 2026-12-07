@@ -1,44 +1,57 @@
-import json
 import os
-import threading
+import json
 import time
+import threading
 from collections import defaultdict, deque
-
 import requests
 import websocket
 
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+# ==============================================================================
+# НАСТРОЙКИ И ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ
+# ==============================================================================
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
-FAPI_REST = "https://fapi.binance.com"
-FAPI_WS_STREAM = "wss://fstream.binance.com/stream"
+FAPI_REST = os.getenv("FAPI_REST", "https://fapi.binance.com")
+FAPI_WS_STREAM = os.getenv("FAPI_WS_STREAM", "wss://fstream.binance.com/stream")
+
+MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "25"))
+HISTORY_LIMIT = int(os.getenv("HISTORY_LIMIT", "100"))
+BTC_SYMBOL = os.getenv("BTC_SYMBOL", "BTCUSDT")
+BTC_DUMP_FILTER_PCT = float(os.getenv("BTC_DUMP_FILTER_PCT", "-1.5"))
+VOL_RATIO_MIN = float(os.getenv("VOL_RATIO_MIN", "1.5"))
 
 TIMEFRAMES = ["1d", "4h", "1h", "15m", "5m", "1m"]
-HISTORY_LIMIT = 120
-MAX_SYMBOLS = 25
-BTC_SYMBOL = "BTCUSDT"
 
 PCT_THRESHOLDS = {
-    "1d": 12.0,
-    "4h": 7.0,
-    "1h": 4.0,
-    "15m": 2.2,
-    "5m": 1.3,
+    "1d": 8.0,
+    "4h": 5.0,
+    "1h": 3.0,
+    "15m": 1.8,
+    "5m": 1.2,
     "1m": 0.8,
 }
 
-VOLUME_SPIKE_RATIO = 2.0
-BTC_DUMP_FILTER_PCT = -1.5
-SIGNAL_COOLDOWN_SEC = 180
+TF_TO_MS = {
+    "1m": 60_000,
+    "5m": 300_000,
+    "15m": 900_000,
+    "1h": 3_600_000,
+    "4h": 14_400_000,
+    "1d": 86_400_000,
+}
 
-candles = defaultdict(lambda: defaultdict(lambda: deque(maxlen=HISTORY_LIMIT)))
-last_signal_ts = defaultdict(float)
 lock = threading.Lock()
+candles = defaultdict(lambda: defaultdict(lambda: deque(maxlen=HISTORY_LIMIT)))
+last_alert_ts = {}
 
 
+# ==============================================================================
+# TELEGRAM И ОТБОР ВОЛАТИЛЬНЫХ АЛЬТКОИНОВ
+# ==============================================================================
 def send_telegram(text: str):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Не заданы TELEGRAM_TOKEN или TELEGRAM_CHAT_ID", flush=True)
+        print("Telegram не настроен: отсутствует TELEGRAM_TOKEN или TELEGRAM_CHAT_ID", flush=True)
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     payload = {
@@ -61,23 +74,46 @@ def get_top_futures_symbols(limit: int = MAX_SYMBOLS):
     r.raise_for_status()
     data = r.json()
 
-    usdt_pairs = []
+    excluded = {
+        BTC_SYMBOL,
+        "ETHUSDT",
+        "BNBUSDT",
+        "USDCUSDT",
+        "FDUSDUSDT",
+        "DAIUSDT",
+        "TUSDUSDT",
+        "USDPUSDT",
+    }
+    min_quote_volume = 5_000_000.0
+    pool_size = max(limit * 4, 80)
+
+    candidates = []
     for item in data:
         sym = item.get("symbol", "")
-        if not sym.endswith("USDT"):
+        if not sym.endswith("USDT") or "_" in sym or sym in excluded:
             continue
-        if "_" in sym:
+
+        try:
+            quote_vol = float(item.get("quoteVolume", 0.0))
+            high_p = float(item.get("highPrice", 0.0))
+            low_p = float(item.get("lowPrice", 0.0))
+        except (TypeError, ValueError):
             continue
-        quote_vol = float(item.get("quoteVolume", 0.0))
-        usdt_pairs.append((sym, quote_vol))
 
-    usdt_pairs.sort(key=lambda x: x[1], reverse=True)
-    symbols = [s for s, _ in usdt_pairs[:limit]]
-    if BTC_SYMBOL not in symbols:
-        symbols.append(BTC_SYMBOL)
-    return symbols
+        if quote_vol < min_quote_volume or low_p <= 0 or high_p < low_p:
+            continue
+
+        vol_range_pct = ((high_p - low_p) / low_p) * 100.0
+        candidates.append((sym, vol_range_pct, quote_vol))
+
+    candidates.sort(key=lambda x: x[1], reverse=True)
+    top_alts = [s for s, _, _ in candidates[:pool_size]][:limit]
+    return top_alts
 
 
+# ==============================================================================
+# ИСТОРИЯ И АНАЛИТИКА
+# ==============================================================================
 def fetch_klines(symbol: str, interval: str, limit: int = HISTORY_LIMIT):
     url = f"{FAPI_REST}/fapi/v1/klines"
     params = {"symbol": symbol, "interval": interval, "limit": limit}
@@ -100,8 +136,9 @@ def fetch_klines(symbol: str, interval: str, limit: int = HISTORY_LIMIT):
 
 
 def preload_history(symbols):
-    print(f"Предзагрузка истории по {len(symbols)} парам...", flush=True)
-    for idx, sym in enumerate(symbols, start=1):
+    all_syms = list(dict.fromkeys(list(symbols) + [BTC_SYMBOL]))
+    print(f"Предзагрузка истории по {len(symbols)} парам (+ {BTC_SYMBOL} для фильтра)...", flush=True)
+    for idx, sym in enumerate(all_syms, start=1):
         for tf in TIMEFRAMES:
             try:
                 klines = fetch_klines(sym, tf, HISTORY_LIMIT)
@@ -110,10 +147,10 @@ def preload_history(symbols):
                     for k in klines:
                         candles[sym][tf].append(k)
             except Exception as e:
-                print(f"Ошибка предзагрузки {sym} [{tf}]: {e}", flush=True)
+                print(f"Ошибка предзагрузки {sym} {tf}: {e}", flush=True)
             time.sleep(0.05)
-        if idx % 5 == 0 or idx == len(symbols):
-            print(f"Загружено пар: {idx}/{len(symbols)}", flush=True)
+        if idx % 5 == 0 or idx == len(all_syms):
+            print(f"Загружено пар: {idx}/{len(all_syms)}", flush=True)
 
 
 def is_btc_dumping():
@@ -154,90 +191,45 @@ def evaluate_symbol_tf(symbol: str, tf: str):
         return None
 
     pct_move = ((curr_price - open_price) / open_price) * 100.0
-    threshold = PCT_THRESHOLDS[tf]
+    threshold = PCT_THRESHOLDS.get(tf, 2.0)
     vol_ratio = calc_volume_ratio(tf_list)
 
     direction = None
-    if pct_move >= threshold and vol_ratio >= VOLUME_SPIKE_RATIO:
+    if pct_move >= threshold and vol_ratio >= VOL_RATIO_MIN:
         direction = "PUMP"
-    elif pct_move <= -threshold and vol_ratio >= VOLUME_SPIKE_RATIO:
+    elif pct_move <= -threshold and vol_ratio >= VOL_RATIO_MIN:
         direction = "DUMP"
 
     if not direction:
         return None
 
-    if direction == "PUMP" and symbol != BTC_SYMBOL:
-        btc_dump, _ = is_btc_dumping()
-        if btc_dump:
-            return None
-
     return {
+        "symbol": symbol,
         "tf": tf,
         "direction": direction,
-        "pct": pct_move,
+        "pct_move": pct_move,
         "vol_ratio": vol_ratio,
         "price": curr_price,
     }
 
 
-def maybe_emit_signal(symbol: str):
-    hits = []
-    for tf in TIMEFRAMES:
-        res = evaluate_symbol_tf(symbol, tf)
-        if res:
-            hits.append(res)
-
-    if not hits:
-        return
-
-    pumps = [h for h in hits if h["direction"] == "PUMP"]
-    dumps = [h for h in hits if h["direction"] == "DUMP"]
-
-    if len(pumps) >= len(dumps) and pumps:
-        sig_type = "PUMP"
-        active_hits = pumps
-    elif dumps:
-        sig_type = "DUMP"
-        active_hits = dumps
-    else:
-        return
-
-    now = time.time()
-    key = f"{symbol}:{sig_type}"
-    with lock:
-        if now - last_signal_ts[key] < SIGNAL_COOLDOWN_SEC:
-            return
-        last_signal_ts[key] = now
-
-    _, btc_pct = is_btc_dumping()
-    emoji = "🚀" if sig_type == "PUMP" else "🔻"
-    lines = [
-        f"{emoji} <b>{sig_type}</b> — <code>{symbol}</code>",
-        f"Цена: <code>{active_hits[-1]['price']}</code> | BTC (15m): <code>{btc_pct:+.2f}%</code>",
-        "Таймфреймы:",
-    ]
-    for h in active_hits:
-        lines.append(
-            f"• <b>{h['tf']}</b>: <code>{h['pct']:+.2f}%</code> (объём x<code>{h['vol_ratio']:.1f}</code>)"
-        )
-
-    send_telegram("\n".join(lines))
-
-
+# ==============================================================================
+# WEBSOCKET ОБРАБОТЧИКИ
+# ==============================================================================
 def on_ws_message(ws, message):
     try:
-        msg = json.loads(message)
-        data = msg.get("data", {})
+        payload = json.loads(message)
+        data = payload.get("data", payload)
         k = data.get("k")
         if not k:
             return
 
-        symbol = k.get("s", "")
+        sym = k.get("s", "")
         tf = k.get("i", "")
-        if tf not in TIMEFRAMES or not symbol:
+        if not sym or tf not in TIMEFRAMES:
             return
 
-        candle = {
+        candle_obj = {
             "open_time": int(k["t"]),
             "open": float(k["o"]),
             "high": float(k["h"]),
@@ -249,15 +241,44 @@ def on_ws_message(ws, message):
         }
 
         with lock:
-            dq = candles[symbol][tf]
-            if dq and dq[-1]["open_time"] == candle["open_time"]:
-                dq[-1] = candle
+            dq = candles[sym][tf]
+            if dq and dq[-1]["open_time"] == candle_obj["open_time"]:
+                dq[-1] = candle_obj
             else:
-                dq.append(candle)
+                dq.append(candle_obj)
 
-        maybe_emit_signal(symbol)
+        active_symbols = getattr(ws, "active_symbols", set())
+        if sym not in active_symbols:
+            return
+
+        signal = evaluate_symbol_tf(sym, tf)
+        if not signal:
+            return
+
+        btc_dump, btc_pct = is_btc_dumping()
+        if signal["direction"] == "PUMP" and btc_dump:
+            return
+
+        cooldown_sec = max(TF_TO_MS.get(tf, 60_000) // 1000, 60)
+        key = (sym, tf, signal["direction"])
+        now_ts = time.time()
+
+        with lock:
+            prev_ts = last_alert_ts.get(key, 0.0)
+            if now_ts - prev_ts < cooldown_sec:
+                return
+            last_alert_ts[key] = now_ts
+
+        emoji = "🚀" if signal["direction"] == "PUMP" else "🔻"
+        msg = (
+            f"{emoji} <b>{signal['direction']}</b> | <code>{signal['symbol']}</code> (<code>{signal['tf']}</code>)\n"
+            f"Цена: <code>{signal['price']}</code>\n"
+            f"Движение: <code>{signal['pct_move']:+.2f}%</code> | Объём: <code>{signal['vol_ratio']:.1f}x</code>\n"
+            f"BTC 15m: <code>{btc_pct:+.2f}%</code>"
+        )
+        send_telegram(msg)
     except Exception as e:
-        print(f"Ошибка обработки WS: {e}", flush=True)
+        print(f"Ошибка обработки WS сообщения: {e}", flush=True)
 
 
 def on_ws_error(ws, error):
@@ -268,23 +289,27 @@ def on_ws_close(ws, close_status_code, close_msg):
     print(f"WS закрыт: {close_status_code} {close_msg}", flush=True)
 
 
+# ==============================================================================
+# ЗАПУСК БОТА
+# ==============================================================================
 def run_futures_bot():
     print(f"[DEBUG v25] token_len={len(TELEGRAM_TOKEN)} chat_id={TELEGRAM_CHAT_ID}", flush=True)
 
     symbols = get_top_futures_symbols(MAX_SYMBOLS)
+    print(f"Отобрано волатильных альткоинов ({len(symbols)}): {', '.join(symbols)}", flush=True)
     preload_history(symbols)
-    
 
+    stream_syms = list(dict.fromkeys(list(symbols) + [BTC_SYMBOL]))
     streams = []
-    for sym in symbols:
+    for sym in stream_syms:
         s_low = sym.lower()
         for tf in TIMEFRAMES:
             streams.append(f"{s_low}@kline_{tf}")
 
     send_telegram(
         f"✅ Binance Futures бот запущен.\n"
-        f"Пар: <code>{len(symbols)}</code>, ТФ: <code>{', '.join(TIMEFRAMES)}</code>,\n"
-        f"фильтр BTC активен."
+        f"Альткоинов: <code>{len(symbols)}</code>, ТФ: 1d, 4h, 1h, 15m, 5m, 1m, фильтр BTC активен.\n"
+        f"Пары: <code>{', '.join(symbols)}</code>"
     )
     print("Бот запущен, подключаемся к WebSocket...", flush=True)
 
@@ -297,6 +322,7 @@ def run_futures_bot():
                 on_error=on_ws_error,
                 on_close=on_ws_close,
             )
+            ws.active_symbols = set(symbols)
             ws.run_forever(ping_interval=20, ping_timeout=10)
         except Exception as e:
             print(f"Ошибка цикла WebSocket: {e}", flush=True)
