@@ -268,7 +268,7 @@ def on_ws_close(ws, close_status_code, close_msg):
     print(f"WS закрыт: {close_status_code} {close_msg}", flush=True)
 
 
- v def run_futures_bot():
+def run_futures_bot():
          print(f"[DEBUG v25] token_len={len(TELEGRAM_TOKEN)} chat_id={TELEGRAM_CHAT_ID!r}", flush=True)
          
     symbols = get_top_futures_symbols(MAX_SYMBOLS)
