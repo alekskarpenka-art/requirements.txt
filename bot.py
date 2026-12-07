@@ -269,10 +269,11 @@ def on_ws_close(ws, close_status_code, close_msg):
 
 
 def run_futures_bot():
-         print(f"[DEBUG v25] token_len={len(TELEGRAM_TOKEN)} chat_id={TELEGRAM_CHAT_ID!r}", flush=True)
-         
+    print(f"[DEBUG v25] token_len={len(TELEGRAM_TOKEN)} chat_id={TELEGRAM_CHAT_ID}", flush=True)
+
     symbols = get_top_futures_symbols(MAX_SYMBOLS)
-        preload_history(symbols)
+    preload_history(symbols)
+    
 
     streams = []
     for sym in symbols:
